@@ -60,6 +60,12 @@ SENDSPIN_URL = env("SENDSPIN_URL", f"ws://{urlparse(MA_URL).hostname}:8927/sends
 HA_WS = HA_URL.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
 CLIENT_NAME = env("CLIENT_NAME", "Sendspin lights")
 LAMP = [x.strip() for x in env("LAMP_ENTITIES").split(",") if x.strip()]
+# White-only lights (colour temperature, no colour), for example a floor lamp. They get a brightness
+# pulse on every beat and a slow warm/cool sweep instead of hue changes.
+WHITE = [x.strip() for x in env("WHITE_ENTITIES", "").split(",") if x.strip()]
+WHITE_KELVIN_MIN = int(env("WHITE_KELVIN_MIN", "2200"))
+WHITE_KELVIN_MAX = int(env("WHITE_KELVIN_MAX", "4000"))
+PULSE_HOLD_S = float(env("PULSE_HOLD_S", "0.12"))  # how long the peak of a pulse is held
 # Optional HA switch (input_boolean) that must be on for the bridge to act. Empty = always active.
 ENABLE_ENTITY = env("ENABLE_ENTITY", "")
 FORCE_ON = env("FORCE_ON", "0") == "1"  # ignore the switch (testing)
@@ -137,11 +143,12 @@ class HomeAssistant:
         self._id += 1
         await self._ws.send_json({"id": self._id, **payload})
 
-    async def light(self, service: str, data: dict) -> None:
+    async def light(self, service: str, data: dict, entities: list[str] | None = None) -> None:
+        targets = entities if entities is not None else LAMP
         payload = {"type": "call_service", "domain": "light", "service": service,
-                   "target": {"entity_id": LAMP}, "service_data": data}
+                   "target": {"entity_id": targets}, "service_data": data}
         if DRY_RUN:
-            LOG.info("DRY light.%s %s", service, data)
+            LOG.info("DRY light.%s %s -> %s", service, data, targets)
             return
         if self._ws is None or self._ws.closed:
             return
@@ -239,11 +246,28 @@ class Effect:
         self.last_cmd = now
         self.hue = (self.hue + HUE_STEP) % 360
         self.sent += 1
+        level = self.brightness()
         asyncio.ensure_future(self.ha.light("turn_on", {
             "hs_color": [round(self.hue), 100],
-            "brightness_pct": self.brightness(),
+            "brightness_pct": level,
             "transition": 0.12,
         }))
+        if WHITE:
+            asyncio.ensure_future(self._pulse(level))
+
+    def kelvin(self) -> int:
+        """Warm to cool and back again as the hue goes round (a triangle wave, so it never snaps)."""
+        t = abs((self.hue % 360) / 180 - 1)
+        return round(WHITE_KELVIN_MIN + (WHITE_KELVIN_MAX - WHITE_KELVIN_MIN) * t)
+
+    async def _pulse(self, level: int) -> None:
+        """Jump to the beat's brightness, hold briefly, then fade most of the way down."""
+        await self.ha.light("turn_on", {"brightness_pct": level, "color_temp_kelvin": self.kelvin(),
+                                        "transition": 0}, WHITE)
+        await asyncio.sleep(PULSE_HOLD_S)
+        if self.active:
+            await self.ha.light("turn_on", {"brightness_pct": max(1, round(level * 0.35)),
+                                            "transition": 0.25}, WHITE)
 
     async def breathe(self) -> None:
         """No beats or peaks for a while (quiet or unanalysed track): follow the loudness slowly."""
@@ -256,14 +280,18 @@ class Effect:
                 continue
             self.last_cmd = now
             self.hue = (self.hue + 6) % 360
+            level = self.brightness()
             await self.ha.light("turn_on", {"hs_color": [round(self.hue), 100],
-                                            "brightness_pct": self.brightness(), "transition": 0.5})
+                                            "brightness_pct": level, "transition": 0.5})
+            if WHITE:
+                await self.ha.light("turn_on", {"brightness_pct": level, "color_temp_kelvin": self.kelvin(),
+                                                "transition": 0.5}, WHITE)
 
     # -- start / stop with lamp snapshot and restore
     async def start(self) -> None:
         if self.active:
             return
-        self.snapshot = {e: self.ha.states.get(e, {}) for e in LAMP}
+        self.snapshot = {e: self.ha.states.get(e, {}) for e in LAMP + WHITE}
         self.active = True
         self.sent = self.skipped = 0
         LOG.info("Music lights ON (lamp was %s)", sorted({s.get('state') for s in self.snapshot.values()}))
@@ -273,22 +301,24 @@ class Effect:
             return
         self.active = False
         LOG.info("Music lights OFF (sent %d commands, skipped %d)", self.sent, self.skipped)
-        was_on = any(s.get("state") == "on" for s in self.snapshot.values())
         await asyncio.sleep(0.6)  # let queued commands finish before restoring
-        if was_on:
-            for entity, s in self.snapshot.items():
-                a = s.get("attributes", {})
-                data: dict = {"brightness": a.get("brightness", 255), "transition": 1}
-                if a.get("color_mode") == "color_temp" and a.get("color_temp_kelvin"):
-                    data["color_temp_kelvin"] = a["color_temp_kelvin"]
-                elif a.get("hs_color"):
-                    data["hs_color"] = a["hs_color"]
-                await self._light_one(entity, "turn_on", data)
-        else:
-            # Bulbs remember the last colour they showed: reset to plain white, then off
-            await self.ha.light("turn_on", {"color_temp_kelvin": 3000, "brightness_pct": 100, "transition": 0})
+        was_on = [e for e, s in self.snapshot.items() if s.get("state") == "on"]
+        was_off = [e for e, s in self.snapshot.items() if s.get("state") == "off"]
+        # Decide per light: one that was on in a group of lights that were off must not be
+        # turned on, and the other way round.
+        for entity in was_on:
+            a = self.snapshot[entity].get("attributes", {})
+            data: dict = {"brightness": a.get("brightness", 255), "transition": 1}
+            if a.get("color_mode") == "color_temp" and a.get("color_temp_kelvin"):
+                data["color_temp_kelvin"] = a["color_temp_kelvin"]
+            elif a.get("hs_color"):
+                data["hs_color"] = a["hs_color"]
+            await self._light_one(entity, "turn_on", data)
+        if was_off:
+            # Bulbs remember the last colour and level they showed: reset them to plain white, then off
+            await self.ha.light("turn_on", {"color_temp_kelvin": 3000, "brightness_pct": 100, "transition": 0}, was_off)
             await asyncio.sleep(1.0)
-            await self.ha.light("turn_off", {"transition": 1})
+            await self.ha.light("turn_off", {"transition": 1}, was_off)
 
     async def _light_one(self, entity: str, service: str, data: dict) -> None:
         if DRY_RUN:
@@ -469,7 +499,7 @@ async def main() -> None:
     await asyncio.sleep(2)  # let the initial state list arrive
     if ENABLE_ENTITY and ENABLE_ENTITY not in ha.states:
         LOG.warning("ENABLE_ENTITY %s does not exist in Home Assistant, the bridge will stay idle", ENABLE_ENTITY)
-    for lamp in LAMP:
+    for lamp in LAMP + WHITE:
         if lamp not in ha.states:
             LOG.warning("Lamp entity %s does not exist in Home Assistant", lamp)
 
