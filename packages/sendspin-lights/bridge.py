@@ -60,12 +60,29 @@ SENDSPIN_URL = env("SENDSPIN_URL", f"ws://{urlparse(MA_URL).hostname}:8927/sends
 HA_WS = HA_URL.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
 CLIENT_NAME = env("CLIENT_NAME", "Sendspin lights")
 LAMP = [x.strip() for x in env("LAMP_ENTITIES").split(",") if x.strip()]
+# How the lights in LAMP_ENTITIES behave: "color" = a new hue on every beat, "white" = the
+# brightness pulse for lights that can only do white (see WHITE_ENTITIES). A colour bulb works in
+# both modes.
+LAMP_MODE = env("LAMP_MODE", "color")
+# "all" = every beat goes to all lights of the group, "rotate" = every beat goes to the next light
+# only. Rotating sends a third of the commands for three bulbs, so every beat can be used even at
+# fast tempos, and it makes a chase effect.
+LAMP_PATTERN = env("LAMP_PATTERN", "all")
 # White-only lights (colour temperature, no colour), for example a floor lamp. They get a brightness
 # pulse on every beat and a slow warm/cool sweep instead of hue changes.
 WHITE = [x.strip() for x in env("WHITE_ENTITIES", "").split(",") if x.strip()]
+WHITE_PATTERN = env("WHITE_PATTERN", "all")
 WHITE_KELVIN_MIN = int(env("WHITE_KELVIN_MIN", "2200"))
 WHITE_KELVIN_MAX = int(env("WHITE_KELVIN_MAX", "4000"))
+# A colour temperature change is far slower than a brightness change on a Zigbee bulb, and one on
+# every beat made the queue back up (reports up to 6 s late in testing). Change it this rarely.
+WHITE_KELVIN_EVERY_S = float(env("WHITE_KELVIN_EVERY_S", "4"))
 PULSE_HOLD_S = float(env("PULSE_HOLD_S", "0.12"))  # how long the peak of a pulse is held
+for _name, _value, _allowed in (("LAMP_MODE", LAMP_MODE, ("color", "white")),
+                                ("LAMP_PATTERN", LAMP_PATTERN, ("all", "rotate")),
+                                ("WHITE_PATTERN", WHITE_PATTERN, ("all", "rotate"))):
+    if _value not in _allowed:
+        raise SystemExit(f"{_name} must be one of {', '.join(_allowed)}, not {_value!r}")
 # Optional HA switch (input_boolean) that must be on for the bridge to act. Empty = always active.
 ENABLE_ENTITY = env("ENABLE_ENTITY", "")
 FORCE_ON = env("FORCE_ON", "0") == "1"  # ignore the switch (testing)
@@ -74,7 +91,10 @@ DRY_RUN = env("DRY_RUN", "0") == "1"  # print commands instead of sending them
 FOLLOW_PLAYERS = [x.strip() for x in env("FOLLOW_PLAYERS").split(",") if x.strip()]
 LATENCY_MS = float(env("LATENCY_MS", "105"))  # measured HA -> bulb report time, sent this much early
 OFFSET_MS = float(env("OFFSET_MS", "0"))  # + = lights later; tune by eye
-MIN_INTERVAL_S = float(env("MIN_INTERVAL_S", "0.34"))  # at most ~3 commands/s, measured Thread limit
+# Longest rate at which one group may be commanded: about 3 commands/s, the measured limit for a lamp
+# of three Thread bulbs when every command goes to all of them. A rotating group is allowed
+# n times as many commands (n = its number of lights), each one only goes to a single light.
+MIN_INTERVAL_S = float(env("MIN_INTERVAL_S", "0.34"))
 MIN_BRIGHTNESS = int(env("MIN_BRIGHTNESS", "25"))
 MAX_BRIGHTNESS = int(env("MAX_BRIGHTNESS", "100"))
 HUE_STEP = int(env("HUE_STEP", "47"))
@@ -179,14 +199,43 @@ class MusicAssistant:
 
 
 # --------------------------------------------------------------------------- the effect
+class Group:
+    """Lights that get the same effect, either all at once or one per beat in turn."""
+
+    def __init__(self, entities: list[str], mode: str, rotate: bool) -> None:
+        self.entities = entities
+        self.mode = mode
+        self.rotate = rotate and len(entities) > 1
+        self.index = 0
+        self.last_cmd = 0.0
+        self.last_kelvin = 0.0
+        self.min_interval = MIN_INTERVAL_S / len(entities) if self.rotate else MIN_INTERVAL_S
+
+    def targets(self) -> list[str]:
+        if not self.rotate:
+            return self.entities
+        entity = self.entities[self.index % len(self.entities)]
+        self.index += 1
+        return [entity]
+
+
+def build_groups() -> list[Group]:
+    groups = []
+    if LAMP:
+        groups.append(Group(LAMP, LAMP_MODE, LAMP_PATTERN == "rotate"))
+    if WHITE:
+        groups.append(Group(WHITE, "white", WHITE_PATTERN == "rotate"))
+    return groups
+
+
 class Effect:
     """Turns visualizer frames into light commands."""
 
-    def __init__(self, ha: HomeAssistant, client: SendspinClient) -> None:
+    def __init__(self, ha: HomeAssistant, client: SendspinClient, groups: list[Group] | None = None) -> None:
         self.ha = ha
         self.client = client
+        self.groups = groups if groups is not None else build_groups()
         self.hue = 0.0
-        self.last_cmd = 0.0
         self.last_beat_seen = 0.0
         self.last_peak_seen = 0.0
         self.loud = 0.0
@@ -196,6 +245,14 @@ class Effect:
         self.last_frame = 0.0
         self.sent = 0
         self.skipped = 0
+
+    @property
+    def entities(self) -> list[str]:
+        return list(dict.fromkeys(e for g in self.groups for e in g.entities))
+
+    @property
+    def last_cmd(self) -> float:
+        return max((g.last_cmd for g in self.groups), default=0.0)
 
     # -- brightness from loudness, relative to the recent range of this track
     def brightness(self) -> int:
@@ -240,34 +297,46 @@ class Effect:
             self.last_peak_seen = now
             if now - self.last_beat_seen < 3:  # beats are available, ignore peaks
                 return
-        if now - self.last_cmd < MIN_INTERVAL_S:
+        due = [g for g in self.groups if now - g.last_cmd >= g.min_interval]
+        if not due:
             self.skipped += 1
             return
-        self.last_cmd = now
         self.hue = (self.hue + HUE_STEP) % 360
-        self.sent += 1
         level = self.brightness()
-        asyncio.ensure_future(self.ha.light("turn_on", {
-            "hs_color": [round(self.hue), 100],
-            "brightness_pct": level,
-            "transition": 0.12,
-        }))
-        if WHITE:
-            asyncio.ensure_future(self._pulse(level))
+        for g in due:
+            g.last_cmd = now
+            self.sent += 1
+            targets = g.targets()
+            if g.mode == "color":
+                asyncio.ensure_future(self.ha.light("turn_on", {
+                    "hs_color": [round(self.hue), 100],
+                    "brightness_pct": level,
+                    "transition": 0.12,
+                }, targets))
+            else:
+                asyncio.ensure_future(self._pulse(g, targets, level, now))
 
     def kelvin(self) -> int:
         """Warm to cool and back again as the hue goes round (a triangle wave, so it never snaps)."""
         t = abs((self.hue % 360) / 180 - 1)
         return round(WHITE_KELVIN_MIN + (WHITE_KELVIN_MAX - WHITE_KELVIN_MIN) * t)
 
-    async def _pulse(self, level: int) -> None:
+    def _kelvin_due(self, group: Group, now: float) -> bool:
+        if now - group.last_kelvin < WHITE_KELVIN_EVERY_S:
+            return False
+        group.last_kelvin = now
+        return True
+
+    async def _pulse(self, group: Group, targets: list[str], level: int, now: float) -> None:
         """Jump to the beat's brightness, hold briefly, then fade most of the way down."""
-        await self.ha.light("turn_on", {"brightness_pct": level, "color_temp_kelvin": self.kelvin(),
-                                        "transition": 0}, WHITE)
+        peak = {"brightness_pct": level, "transition": 0}
+        if self._kelvin_due(group, now):
+            peak["color_temp_kelvin"] = self.kelvin()
+        await self.ha.light("turn_on", peak, targets)
         await asyncio.sleep(PULSE_HOLD_S)
         if self.active:
             await self.ha.light("turn_on", {"brightness_pct": max(1, round(level * 0.35)),
-                                            "transition": 0.25}, WHITE)
+                                            "transition": 0.25}, targets)
 
     async def breathe(self) -> None:
         """No beats or peaks for a while (quiet or unanalysed track): follow the loudness slowly."""
@@ -276,22 +345,28 @@ class Effect:
             now = time.monotonic()
             if not self.active or now - self.last_frame > 2:
                 continue
-            if now - max(self.last_beat_seen, self.last_peak_seen) < 2 or now - self.last_cmd < 0.5:
+            if now - max(self.last_beat_seen, self.last_peak_seen) < 2:
                 continue
-            self.last_cmd = now
+            due = [g for g in self.groups if now - g.last_cmd >= 0.5]
+            if not due:
+                continue
             self.hue = (self.hue + 6) % 360
             level = self.brightness()
-            await self.ha.light("turn_on", {"hs_color": [round(self.hue), 100],
-                                            "brightness_pct": level, "transition": 0.5})
-            if WHITE:
-                await self.ha.light("turn_on", {"brightness_pct": level, "color_temp_kelvin": self.kelvin(),
-                                                "transition": 0.5}, WHITE)
+            for g in due:
+                g.last_cmd = now
+                if g.mode == "color":
+                    data = {"hs_color": [round(self.hue), 100], "brightness_pct": level, "transition": 0.5}
+                else:
+                    data = {"brightness_pct": level, "transition": 0.5}
+                    if self._kelvin_due(g, now):
+                        data["color_temp_kelvin"] = self.kelvin()
+                await self.ha.light("turn_on", data, g.targets())
 
     # -- start / stop with lamp snapshot and restore
     async def start(self) -> None:
         if self.active:
             return
-        self.snapshot = {e: self.ha.states.get(e, {}) for e in LAMP + WHITE}
+        self.snapshot = {e: self.ha.states.get(e, {}) for e in self.entities}
         self.active = True
         self.sent = self.skipped = 0
         LOG.info("Music lights ON (lamp was %s)", sorted({s.get('state') for s in self.snapshot.values()}))
@@ -499,7 +574,7 @@ async def main() -> None:
     await asyncio.sleep(2)  # let the initial state list arrive
     if ENABLE_ENTITY and ENABLE_ENTITY not in ha.states:
         LOG.warning("ENABLE_ENTITY %s does not exist in Home Assistant, the bridge will stay idle", ENABLE_ENTITY)
-    for lamp in LAMP + WHITE:
+    for lamp in effect.entities:
         if lamp not in ha.states:
             LOG.warning("Lamp entity %s does not exist in Home Assistant", lamp)
 
