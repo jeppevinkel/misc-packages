@@ -26,7 +26,8 @@ Image: `ghcr.io/jeppevinkel/sendspin-lights`
 
 ## Requirements
 
-- Music Assistant with the Sendspin provider (tested with 2.10.15) and an API token.
+- Music Assistant with the Sendspin provider (tested with 2.10.15) and an API token. To pair
+  itself, the token needs to be allowed to configure players.
 - Home Assistant and a long-lived access token.
 - The `aiosendspin` version in `requirements.txt` must match the one bundled with your Music
   Assistant server, or the client may not connect.
@@ -40,9 +41,17 @@ docker compose up -d
 docker compose logs -f
 ```
 
-The first start logs `PAIRING CODE ...`. Approve the new player in Music Assistant
-(Settings, Players) and enter the code. Keep the `/state` volume, or the client has to be
-approved again. Then play something on a followed player.
+### Pairing
+
+On first start the client has to be paired with Music Assistant. With `AUTO_PAIR=1` (the default)
+it does this itself: it starts the player setup flow for its own player through the Music
+Assistant API and types in the code it shows, exactly as you would. This needs a token that may
+configure players (an administrator's token does). If the token is not allowed to, or you set
+`AUTO_PAIR=0`, the log shows `PAIRING CODE ...` and you approve the new player in Music Assistant
+(Settings, Players) and enter the code by hand.
+
+Keep the `/state` volume: the pairing lives there, and without it the client pairs again as a new
+device. Then play something on a followed player.
 
 ## Limits
 
