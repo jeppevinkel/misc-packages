@@ -1,0 +1,160 @@
+name: Build packages
+
+# Every folder under packages/ with a Dockerfile is a package; the image name is the folder name.
+#  - pull requests and pushes to main: build the changed packages (this also runs their tests,
+#    which live inside the Dockerfile). Nothing is published.
+#  - a tag named <package>/v<version> (for example sendspin-lights/v0.1.0): build for amd64 and
+#    arm64 and publish ghcr.io/<owner>/<package>:<version> (plus :<major.minor> and :latest
+#    unless the version has a pre-release suffix such as -rc1).
+#  - workflow_dispatch: build all packages (no publishing).
+
+on:
+  pull_request:
+    paths:
+      - packages/**
+      - .github/workflows/build.yaml
+  push:
+    branches: [main]
+    tags: ['*/v*']
+    paths:
+      - packages/**
+      - .github/workflows/build.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          publish=false
+          version=""
+          all=$(find packages -mindepth 2 -maxdepth 2 -name Dockerfile -printf '%h\n' | cut -d/ -f2 | sort)
+
+          if [ "$REF_TYPE" = tag ]; then
+            package="${REF_NAME%%/v*}"
+            version="${REF_NAME#*/v}"
+            if [ ! -f "packages/$package/Dockerfile" ]; then
+              echo "::error::Tag $REF_NAME does not name a package under packages/"
+              exit 1
+            fi
+            if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+              echo "::error::Tag version '$version' is not semver (1.2.3 or 1.2.3-rc1)"
+              exit 1
+            fi
+            changed="$package"
+            publish=true
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            changed="$all"
+          else
+            if [ "$EVENT" = pull_request ]; then base="$PR_BASE"; else base="$PUSH_BEFORE"; fi
+            if [ -z "$base" ] || echo "$base" | grep -Eq '^0+$'; then
+              changed="$all"
+            elif git diff --name-only "$base" HEAD -- .github/workflows/build.yaml | grep -q .; then
+              changed="$all"
+            else
+              changed=$(git diff --name-only "$base" HEAD -- packages | cut -d/ -f2 | sort -u)
+            fi
+          fi
+
+          # keep only packages that still exist (a package may have been deleted)
+          existing=()
+          for p in $changed; do
+            if [ -f "packages/$p/Dockerfile" ]; then existing+=("$p"); fi
+          done
+          json=$(printf '%s\n' "${existing[@]}" | jq -R . | jq -sc 'map(select(length > 0))')
+          {
+            echo "packages=$json"
+            echo "publish=$publish"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packages to build: $json (publish=$publish)"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.packages) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the image tags
+        id: tags
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = true ]; then
+            {
+              echo "rules<<EOF"
+              echo "type=raw,value=$VERSION"
+              if ! echo "$VERSION" | grep -q -- '-'; then
+                echo "type=raw,value=${VERSION%.*}"
+                echo "type=raw,value=latest"
+              fi
+              echo "EOF"
+              echo "platforms=linux/amd64,linux/arm64"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "rules=type=raw,value=build-check"
+              echo "platforms=linux/amd64"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v4
+        if: needs.plan.outputs.publish == 'true'
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.package }}
+          tags: ${{ steps.tags.outputs.rules }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: packages/${{ matrix.package }}
+          platforms: ${{ steps.tags.outputs.platforms }}
+          push: ${{ needs.plan.outputs.publish == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.package }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.package }}

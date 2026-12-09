@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /packages/sendspin-lights
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /packages/sendspin-lights
+    schedule:
+      interval: weekly
+    ignore:
+      # Must match the version bundled with the Music Assistant server, bump it by hand
+      - dependency-name: aiosendspin
