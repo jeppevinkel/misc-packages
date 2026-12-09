@@ -1,5 +1,5 @@
 # Must match the aiosendspin version bundled with your Music Assistant server
 # (Music Assistant 2.10.x ships 11.0.0, 2.11 ships 13.0.0). A different version may not connect.
 aiosendspin==11.0.0
-aiohttp>=3.9
+aiohttp>=3.14.5
 cryptography>=51.0.1
