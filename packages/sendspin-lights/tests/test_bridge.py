@@ -5,10 +5,15 @@ import bridge
 
 class FakeHA:
     def __init__(self):
-        self.calls = []
+        self.calls = []  # (service, data) for lamp commands, (service, data, entities) for others
+        self.sent = []  # raw per-entity calls made through _send
+        self.states = {}
 
-    async def light(self, service, data):
-        self.calls.append((service, data))
+    async def light(self, service, data, entities=None):
+        self.calls.append((service, data) if entities is None else (service, data, entities))
+
+    async def _send(self, payload):
+        self.sent.append(payload)
 
 
 def make_effect():
@@ -227,3 +232,74 @@ def test_begin_retries_until_music_assistant_knows_the_player(monkeypatch):
     ap = begin(ma, FakeStore([]), monkeypatch)
     assert ap.flow_id == "f2"
     assert len(ma.calls) == 2
+
+
+# ---------------------------------------------------------------- white-only lights
+def test_beat_pulses_the_white_lights_and_fades_them(monkeypatch):
+    monkeypatch.setattr(bridge, "WHITE", ["light.stand"])
+    monkeypatch.setattr(bridge, "PULSE_HOLD_S", 0.01)
+
+    async def run():
+        effect, ha = make_effect()
+        effect._fire("beat")
+        await asyncio.sleep(0.1)
+        return ha
+
+    calls = asyncio.run(run()).calls
+    lamp = [c for c in calls if len(c) == 2]
+    white = [c for c in calls if len(c) == 3]
+    assert len(lamp) == 1 and "hs_color" in lamp[0][1]
+    assert len(white) == 2 and all(c[2] == ["light.stand"] for c in white)
+    peak, fade = white[0][1], white[1][1]
+    assert "hs_color" not in peak and peak["transition"] == 0
+    assert bridge.WHITE_KELVIN_MIN <= peak["color_temp_kelvin"] <= bridge.WHITE_KELVIN_MAX
+    assert fade["brightness_pct"] < peak["brightness_pct"] and fade["transition"] > 0
+
+
+def test_nothing_is_pulsed_without_white_lights():
+    async def run():
+        effect, ha = make_effect()
+        effect._fire("beat")
+        await asyncio.sleep(0.05)
+        return ha
+
+    assert all(len(c) == 2 for c in asyncio.run(run()).calls)
+
+
+def test_white_sweep_stays_in_range_and_is_continuous():
+    effect, _ = make_effect()
+    values = []
+    for hue in range(0, 721, 5):
+        effect.hue = hue % 360
+        values.append(effect.kelvin())
+    assert min(values) >= bridge.WHITE_KELVIN_MIN and max(values) <= bridge.WHITE_KELVIN_MAX
+    # no snap back: neighbouring steps never jump by more than a few percent of the range
+    assert max(abs(a - b) for a, b in zip(values, values[1:])) < (bridge.WHITE_KELVIN_MAX - bridge.WHITE_KELVIN_MIN) * 0.1
+
+
+def test_restore_decides_per_light_not_for_the_whole_group(monkeypatch):
+    """The stand was on and the lamp bulbs were off: only the stand may be turned on afterwards."""
+    monkeypatch.setattr(bridge, "DRY_RUN", False)
+
+    async def fast(_):
+        return None
+
+    monkeypatch.setattr(bridge.asyncio, "sleep", fast)
+
+    async def run():
+        effect, ha = make_effect()
+        effect.snapshot = {
+            "light.stand": {"state": "on", "attributes": {"brightness": 200, "color_mode": "color_temp",
+                                                           "color_temp_kelvin": 2702}},
+            "light.bulb": {"state": "off", "attributes": {}},
+            "light.gone": {},
+        }
+        await effect.stop()
+        return ha
+
+    ha = asyncio.run(run())
+    restored = [(p["target"]["entity_id"], p["service_data"]) for p in ha.sent]
+    assert restored == [("light.stand", {"brightness": 200, "transition": 1, "color_temp_kelvin": 2702})]
+    # the light that was off is reset to white and turned off again, the unknown one is left alone
+    assert [c[0] for c in ha.calls] == ["turn_on", "turn_off"]
+    assert all(c[2] == ["light.bulb"] for c in ha.calls)

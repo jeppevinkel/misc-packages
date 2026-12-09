@@ -24,6 +24,22 @@ Image: `ghcr.io/jeppevinkel/sendspin-lights`
    lights. Lights that were off first get the colour they remember reset to white, so the next
    plain "on" is not left on a party colour.
 
+## White-only lights (floor lamps and the like)
+
+Put a light that only has colour temperature (no colour) in `WHITE_ENTITIES`, not in
+`LAMP_ENTITIES`. Home Assistant cannot show a hue on such a light. If you send it a colour anyway it
+quietly converts the hue to some colour temperature, and the result is unrelated to the hue
+(measured on a TRADFRI white-spectrum bulb: red 4000 K, yellow 3597 K, green 4000 K, blue 2538 K), so
+it would jump between warm and cool at random.
+
+White lights get their own effect on every beat: the brightness jumps to the beat's level, is
+held for `PULSE_HOLD_S`, then fades most of the way down. The colour temperature sweeps slowly
+between `WHITE_KELVIN_MIN` and `WHITE_KELVIN_MAX` as the colours of the other lights go round.
+Without beats they follow the loudness like the coloured lights.
+
+Each light is restored on its own when the music stops: lights that were on get their old level and
+colour temperature back, lights that were off are reset and turned off.
+
 ## Requirements
 
 - Music Assistant with the Sendspin provider (tested with 2.10.15) and an API token. To pair
@@ -65,7 +81,9 @@ Measured with a Thread/Matter lamp of three colour bulbs, commands sent from Hom
 | 4 | 421 ms | 477 ms | 1% |
 | 8 | n/a | n/a | 92% |
 
-The bulbs of one lamp also change about 65 ms apart. After a burst at 8 per second the mesh needed
+A Zigbee (Zigbee2MQTT) white bulb took everything up to 6 commands per second with a steady
+125 ms report time and no losses, so it has more headroom than the Thread lamp. The bulbs of one
+Thread lamp change about 65 ms apart. After a burst at 8 per second the mesh needed
 about two minutes to drain. `MIN_INTERVAL_S` keeps the bridge below this, so fast tempos get a
 colour change on some beats, not all. Zigbee or Wi-Fi lights will have their own limits.
 
