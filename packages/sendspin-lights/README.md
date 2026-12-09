@@ -34,11 +34,25 @@ it would jump between warm and cool at random.
 
 White lights get their own effect on every beat: the brightness jumps to the beat's level, is
 held for `PULSE_HOLD_S`, then fades most of the way down. The colour temperature sweeps slowly
-between `WHITE_KELVIN_MIN` and `WHITE_KELVIN_MAX` as the colours of the other lights go round.
-Without beats they follow the loudness like the coloured lights.
+between `WHITE_KELVIN_MIN` and `WHITE_KELVIN_MAX` as the colours of the other lights go round, but it
+is only changed every `WHITE_KELVIN_EVERY_S` seconds (default 4): a colour temperature change is
+much slower than a brightness change on a Zigbee bulb, and sending one with every beat let the
+queue back up. Without beats the white lights follow the loudness like the coloured lights.
 
 Each light is restored on its own when the music stops: lights that were on get their old level and
 colour temperature back, lights that were off are reset and turned off.
+
+## One light per beat, and white mode for colour bulbs
+
+`LAMP_PATTERN=rotate` sends every beat to the next bulb only (bulb 1, bulb 2, bulb 3, bulb 1, ...)
+instead of to all of them. Every bulb gets its own hue, so it looks like a chase, and the radio
+carries a third of the traffic, so the rate cap is raised accordingly (`MIN_INTERVAL_S` divided by
+the number of bulbs). `WHITE_PATTERN` does the same for the white lights. Put the bulbs in
+`LAMP_ENTITIES` in the order you want them to light up.
+
+`LAMP_MODE=white` runs the lights in `LAMP_ENTITIES` with the white effect instead of hue changes,
+which suits colour bulbs when you want a calmer, pulsing white look. (A colour bulb listed under
+`WHITE_ENTITIES` does the same.)
 
 ## Requirements
 
@@ -81,9 +95,30 @@ Measured with a Thread/Matter lamp of three colour bulbs, commands sent from Hom
 | 4 | 421 ms | 477 ms | 1% |
 | 8 | n/a | n/a | 92% |
 
-A Zigbee (Zigbee2MQTT) white bulb took everything up to 6 commands per second with a steady
-125 ms report time and no losses, so it has more headroom than the Thread lamp. The bulbs of one
-Thread lamp change about 65 ms apart. After a burst at 8 per second the mesh needed
+The bulbs of one Thread lamp change about 65 ms apart. One command to a single bulb is quicker than
+one to all three, so with `LAMP_PATTERN=rotate`:
+
+| single-bulb commands/s | bulb report median | p95 | lost |
+|---|---|---|---|
+| 3 | 58 ms | 84 ms | 0% |
+| 6 | 57 ms | 65 ms | 0% |
+| 9 | 61 ms | 82 ms | 0% |
+| 12 | 356 ms | 487 ms | 0% |
+| 15 | 441 ms | 632 ms | 39% |
+
+so the safe budget is about 9 commands per second in total, three times what a command to all
+three bulbs allows.
+
+A Zigbee (Zigbee2MQTT) white bulb on a weak link (link quality 51) handled a brightness pulse per
+beat well, but not a colour temperature change on every beat:
+
+| per beat (2 beats/s) | report median | p95 | worst |
+|---|---|---|---|
+| brightness + colour temperature, then fade | 235 ms | 2725 ms | 6226 ms |
+| brightness, then fade (colour temperature every 8th beat) | 133 ms | 368 ms | 379 ms |
+| brightness only | 108 ms | 114 ms | 121 ms |
+
+hence `WHITE_KELVIN_EVERY_S`. After a burst at 8 per second the mesh needed
 about two minutes to drain. `MIN_INTERVAL_S` keeps the bridge below this, so fast tempos get a
 colour change on some beats, not all. Zigbee or Wi-Fi lights will have their own limits.
 

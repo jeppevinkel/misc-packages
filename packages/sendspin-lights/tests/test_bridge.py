@@ -5,12 +5,13 @@ import bridge
 
 class FakeHA:
     def __init__(self):
-        self.calls = []  # (service, data) for lamp commands, (service, data, entities) for others
+        self.calls = []  # (service, data, entities)
         self.sent = []  # raw per-entity calls made through _send
         self.states = {}
 
     async def light(self, service, data, entities=None):
-        self.calls.append((service, data) if entities is None else (service, data, entities))
+        # always (service, data, entities); None means the default lamp list
+        self.calls.append((service, data, entities))
 
     async def _send(self, payload):
         self.sent.append(payload)
@@ -63,15 +64,16 @@ def test_commands_are_rate_limited():
     effect, ha = asyncio.run(run())
     assert len(ha.calls) == 1
     assert effect.skipped == 4
-    service, data = ha.calls[0]
-    assert service == "turn_on" and data["hs_color"][1] == 100
+    service, data, entities = ha.calls[0]
+    assert service == "turn_on" and data["hs_color"][1] == 100 and entities == ["light.a", "light.b"]
 
 
 def test_peaks_are_ignored_while_beats_are_flowing():
     async def run():
         effect, ha = make_effect()
         effect._fire("beat")
-        effect.last_cmd = 0  # pretend the rate limit has passed
+        for g in effect.groups:
+            g.last_cmd = 0  # pretend the rate limit has passed
         effect._fire("peak")
         await asyncio.sleep(0.05)
         return ha
@@ -246,10 +248,10 @@ def test_beat_pulses_the_white_lights_and_fades_them(monkeypatch):
         return ha
 
     calls = asyncio.run(run()).calls
-    lamp = [c for c in calls if len(c) == 2]
-    white = [c for c in calls if len(c) == 3]
+    lamp = [c for c in calls if c[2] == ["light.a", "light.b"]]
+    white = [c for c in calls if c[2] == ["light.stand"]]
     assert len(lamp) == 1 and "hs_color" in lamp[0][1]
-    assert len(white) == 2 and all(c[2] == ["light.stand"] for c in white)
+    assert len(white) == 2
     peak, fade = white[0][1], white[1][1]
     assert "hs_color" not in peak and peak["transition"] == 0
     assert bridge.WHITE_KELVIN_MIN <= peak["color_temp_kelvin"] <= bridge.WHITE_KELVIN_MAX
@@ -263,7 +265,7 @@ def test_nothing_is_pulsed_without_white_lights():
         await asyncio.sleep(0.05)
         return ha
 
-    assert all(len(c) == 2 for c in asyncio.run(run()).calls)
+    assert all(c[2] == ["light.a", "light.b"] for c in asyncio.run(run()).calls)
 
 
 def test_white_sweep_stays_in_range_and_is_continuous():
@@ -303,3 +305,85 @@ def test_restore_decides_per_light_not_for_the_whole_group(monkeypatch):
     # the light that was off is reset to white and turned off again, the unknown one is left alone
     assert [c[0] for c in ha.calls] == ["turn_on", "turn_off"]
     assert all(c[2] == ["light.bulb"] for c in ha.calls)
+
+
+# ---------------------------------------------------------------- rotating and white-mode groups
+def fire_beats(effect, count, gap=0.0):
+    async def run():
+        for _ in range(count):
+            effect._fire("beat")
+            if gap:
+                await asyncio.sleep(gap)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+
+def three_bulbs(monkeypatch, pattern="rotate", mode="color"):
+    monkeypatch.setattr(bridge, "LAMP", ["light.b1", "light.b2", "light.b3"])
+    monkeypatch.setattr(bridge, "LAMP_PATTERN", pattern)
+    monkeypatch.setattr(bridge, "LAMP_MODE", mode)
+    return make_effect()
+
+
+def test_rotating_group_sends_each_beat_to_the_next_bulb_only(monkeypatch):
+    effect, ha = three_bulbs(monkeypatch)
+    for g in effect.groups:
+        g.min_interval = 0  # only the order matters here
+    fire_beats(effect, 4)
+    assert [c[2] for c in ha.calls] == [["light.b1"], ["light.b2"], ["light.b3"], ["light.b1"]]
+
+
+def test_rotating_group_is_allowed_proportionally_more_commands(monkeypatch):
+    effect, _ = three_bulbs(monkeypatch)
+    (group,) = effect.groups
+    assert abs(group.min_interval - bridge.MIN_INTERVAL_S / 3) < 1e-9
+    effect2, _ = three_bulbs(monkeypatch, pattern="all")
+    assert effect2.groups[0].min_interval == bridge.MIN_INTERVAL_S
+
+
+def test_rotating_group_uses_every_beat_at_a_tempo_the_plain_group_would_drop(monkeypatch):
+    # beats 0.15 s apart (400 BPM, far beyond music, just to prove the rate budget)
+    effect, ha = three_bulbs(monkeypatch)
+    fire_beats(effect, 5, gap=0.15)
+    assert len(ha.calls) == 5
+    effect_all, ha_all = three_bulbs(monkeypatch, pattern="all")
+    fire_beats(effect_all, 5, gap=0.15)
+    assert len(ha_all.calls) < 5
+
+
+def test_each_bulb_of_a_rotating_group_gets_its_own_hue(monkeypatch):
+    effect, ha = three_bulbs(monkeypatch)
+    for g in effect.groups:
+        g.min_interval = 0
+    fire_beats(effect, 3)
+    hues = [c[1]["hs_color"][0] for c in ha.calls]
+    assert len(set(hues)) == 3
+
+
+def test_colour_bulbs_can_be_run_in_white_mode(monkeypatch):
+    effect, ha = three_bulbs(monkeypatch, pattern="all", mode="white")
+    fire_beats(effect, 1)
+    assert all("hs_color" not in c[1] for c in ha.calls)
+    assert ha.calls[0][1]["brightness_pct"] > 0 and ha.calls[0][2] == ["light.b1", "light.b2", "light.b3"]
+
+
+def test_colour_temperature_is_changed_rarely(monkeypatch):
+    monkeypatch.setattr(bridge, "WHITE", ["light.stand"])
+    monkeypatch.setattr(bridge, "LAMP", [])
+    monkeypatch.setattr(bridge, "PULSE_HOLD_S", 0.0)
+    monkeypatch.setattr(bridge, "WHITE_KELVIN_EVERY_S", 4.0)
+    effect, ha = make_effect()
+    effect.groups[0].min_interval = 0
+    fire_beats(effect, 6)
+    peaks = [c[1] for c in ha.calls if c[1]["transition"] == 0]
+    assert len(peaks) == 6
+    assert sum("color_temp_kelvin" in p for p in peaks) == 1  # only the first one
+
+
+def test_modes_and_patterns_are_validated():
+    import subprocess, sys, os
+    env = dict(os.environ, LAMP_PATTERN="sideways")
+    r = subprocess.run([sys.executable, "-c", "import bridge"], env=env, cwd=os.path.dirname(bridge.__file__),
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "LAMP_PATTERN" in (r.stderr + r.stdout)
