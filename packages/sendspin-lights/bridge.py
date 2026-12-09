@@ -72,6 +72,8 @@ MIN_INTERVAL_S = float(env("MIN_INTERVAL_S", "0.34"))  # at most ~3 commands/s, 
 MIN_BRIGHTNESS = int(env("MIN_BRIGHTNESS", "25"))
 MAX_BRIGHTNESS = int(env("MAX_BRIGHTNESS", "100"))
 HUE_STEP = int(env("HUE_STEP", "47"))
+# Approve this client's own pairing through the Music Assistant API (needs a token that may configure players)
+AUTO_PAIR = env("AUTO_PAIR", "1") == "1"
 TYPES = ["loudness", "beat", "peak"]
 
 
@@ -312,15 +314,97 @@ def load_identity() -> Identity:
     return Identity(private_bytes=priv, public_bytes=pub)
 
 
-async def show_code(code, *, grouped=None) -> None:
-    if grouped is not None:
-        LOG.warning('PAIRING CODE %s: approve the "%s" player in Music Assistant', grouped, CLIENT_NAME)
+class AutoPair:
+    """Answer this client's own pairing request through Music Assistant's player setup flow.
+
+    Music Assistant asks an operator to type the code the device shows. The device is this
+    program, so it knows the code and, with a token that may configure players, can type it
+    itself: start the setup flow for our own player and submit the code.
+    """
+
+    def __init__(self, ma: MusicAssistant, peer_id: str) -> None:
+        self.ma = ma
+        self.peer_id = peer_id
+        self.flow_id: str | None = None
+        self._lock = asyncio.Lock()
+
+    async def on_code(self, code: str | None, grouped: str | None) -> None:
+        if code is None and grouped is None:  # the exchange ended, nothing to show any more
+            return
+        shown = grouped or code
+        if not AUTO_PAIR:
+            LOG.warning('PAIRING CODE %s: approve the "%s" player in Music Assistant', shown, CLIENT_NAME)
+            return
+        async with self._lock:
+            try:
+                await self._submit(shown)
+            except aiohttp.ClientResponseError as err:
+                self.flow_id = None
+                hint = " (the token probably may not configure players)" if err.status in (401, 403) else ""
+                LOG.warning('Automatic pairing failed: Music Assistant answered %s%s. Approve "%s" by hand, code %s',
+                            err.status, hint, CLIENT_NAME, shown)
+            except Exception as err:  # keep the client alive, a person can still approve it
+                self.flow_id = None
+                LOG.warning('Automatic pairing failed: %s. Approve "%s" by hand, code %s', err, CLIENT_NAME, shown)
+
+    async def begin(self, store) -> None:
+        """Start the setup flow when this client is not paired yet.
+
+        Music Assistant only asks a device for its code once someone opens the setup flow, which
+        is normally a person clicking the new player. The flow may also not exist for a few
+        seconds after the connection, so retry a little.
+        """
+        if not AUTO_PAIR:
+            return
+        for _ in range(6):
+            await asyncio.sleep(3)
+            async with self._lock:
+                if await store.list_records():
+                    return  # already paired
+                if self.flow_id is not None:
+                    return
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        step = await self.ma.api(session, "config/players/setup", player_id=self.peer_id)
+                except Exception as err:
+                    LOG.info("Pairing flow not ready yet (%s)", err)
+                    continue
+                if step.get("type") != "form":
+                    LOG.info("Nothing to pair (%s)", step.get("reason") or step.get("type"))
+                    return
+                self.flow_id = step["flow_id"]
+                LOG.info("Started the pairing flow in Music Assistant, waiting for the code")
+                return
+
+    async def _submit(self, shown: str) -> None:
+        async with aiohttp.ClientSession() as session:
+            if self.flow_id is None:
+                step = await self.ma.api(session, "config/players/setup", player_id=self.peer_id)
+                if step.get("type") != "form":
+                    LOG.info("Nothing to pair (%s)", step.get("reason") or step.get("type"))
+                    return
+                self.flow_id = step["flow_id"]
+            step = await self.ma.api(session, "config/flows/submit", flow_id=self.flow_id,
+                                     values={"pairing_pin": shown})
+            if step.get("type") == "form" and step.get("errors"):
+                LOG.warning("Music Assistant did not accept the code yet (%s), will retry with the next code",
+                            step["errors"])
+            else:
+                LOG.info("Submitted the pairing code to Music Assistant")
+                if step.get("type") != "progress":
+                    self.flow_id = None
 
 
-async def make_client() -> SendspinClient:
+async def make_client(ma: MusicAssistant) -> tuple[SendspinClient, AutoPair, FileClientPairingStore]:
     store = await FileClientPairingStore.open(STATE_DIR / "pairing.json")
+    identity = load_identity()
+    autopair = AutoPair(ma, identity.peer_id)
+
+    async def show_code(code, *, grouped=None) -> None:
+        await autopair.on_code(code, grouped)
+
     client = SendspinClient(
-        load_identity(), CLIENT_NAME, [Roles.PLAYER, Roles.VISUALIZER],
+        identity, CLIENT_NAME, [Roles.PLAYER, Roles.VISUALIZER],
         pairing_store=store,
         pairing_support=PairingSupport(pairing_code_display=show_code, offer_static_pairing_code=False),
         device_info=DeviceInfo(product_name="sendspin-lights", manufacturer="local"),
@@ -332,7 +416,7 @@ async def make_client() -> SendspinClient:
     )
     client.add_audio_chunk_listener(lambda *a, **k: None)  # silent sink, audio is discarded
     client.open_pairing_window()
-    return client
+    return client, autopair, store
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -375,7 +459,7 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     ha = HomeAssistant(secret("HA_TOKEN"))
     ma = MusicAssistant(secret("MA_TOKEN"))
-    client = await make_client()
+    client, autopair, store = await make_client(ma)
     effect = Effect(ha, client)
     client.add_visualizer_listener(effect.on_frames)
 
@@ -402,6 +486,7 @@ async def main() -> None:
                     await client.connect(SENDSPIN_URL)
                     await client.send_player_state(available=True, volume=0, muted=True)
                     LOG.info("Connected to Music Assistant")
+                    asyncio.create_task(autopair.begin(store))
             except Exception as err:
                 LOG.warning("Sendspin connect failed: %s", err)
             await asyncio.sleep(10)

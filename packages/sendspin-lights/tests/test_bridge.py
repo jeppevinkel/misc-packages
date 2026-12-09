@@ -107,3 +107,123 @@ def test_secret_reads_a_key_value_file_or_a_bare_token(tmp_path, monkeypatch):
     assert bridge.secret("T1") == "xyz789"
     monkeypatch.setenv("T1", "direct")
     assert bridge.secret("T1") == "direct"
+
+
+# ---------------------------------------------------------------- automatic pairing
+import aiohttp  # noqa: E402
+
+
+class FakeMA:
+    """Stands in for MusicAssistant.api with scripted answers per command."""
+
+    def __init__(self, answers):
+        self.answers = {k: list(v) for k, v in answers.items()}
+        self.calls = []
+
+    async def api(self, session, command, **args):
+        self.calls.append((command, args))
+        answer = self.answers[command].pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def pair(ma, *codes):
+    async def run():
+        ap = bridge.AutoPair(ma, "peer-1")
+        for code, grouped in codes:
+            await ap.on_code(code, grouped)
+        return ap
+
+    return asyncio.run(run())
+
+
+def test_autopair_starts_the_flow_and_submits_the_displayed_code():
+    ma = FakeMA({
+        "config/players/setup": [{"type": "form", "flow_id": "f1", "step_id": "enter_pin"}],
+        "config/flows/submit": [{"type": "progress", "step_id": "confirming"}],
+    })
+    ap = pair(ma, ("123456", "123-456"))
+    assert ma.calls == [
+        ("config/players/setup", {"player_id": "peer-1"}),
+        ("config/flows/submit", {"flow_id": "f1", "values": {"pairing_pin": "123-456"}}),
+    ]
+    assert ap.flow_id == "f1"  # still confirming
+
+
+def test_autopair_does_nothing_when_there_is_nothing_to_pair():
+    ma = FakeMA({"config/players/setup": [{"type": "abort", "reason": "already_paired"}]})
+    pair(ma, ("123456", "123-456"))
+    assert [c for c, _ in ma.calls] == ["config/players/setup"]
+
+
+def test_autopair_retries_with_the_next_code_on_the_same_flow():
+    form_error = {"type": "form", "flow_id": "f1", "errors": {"base": "pin mismatch"}}
+    ma = FakeMA({
+        "config/players/setup": [{"type": "form", "flow_id": "f1", "step_id": "enter_pin"}],
+        "config/flows/submit": [form_error, {"type": "progress"}],
+    })
+    pair(ma, ("111111", "111-111"), ("222222", "222-222"))
+    submits = [a for c, a in ma.calls if c == "config/flows/submit"]
+    assert [s["values"]["pairing_pin"] for s in submits] == ["111-111", "222-222"]
+    assert [c for c, _ in ma.calls].count("config/players/setup") == 1
+
+
+def test_autopair_survives_a_refused_token():
+    refused = aiohttp.ClientResponseError(request_info=None, history=(), status=403)
+    ma = FakeMA({"config/players/setup": [refused]})
+    ap = pair(ma, ("123456", "123-456"))
+    assert ap.flow_id is None  # no exception escaped, a person can still approve it
+
+
+def test_autopair_ignores_the_end_of_the_exchange_and_the_off_switch(monkeypatch):
+    ma = FakeMA({})
+    pair(ma, (None, None))
+    monkeypatch.setattr(bridge, "AUTO_PAIR", False)
+    pair(ma, ("123456", "123-456"))
+    assert ma.calls == []
+
+
+class FakeStore:
+    def __init__(self, records):
+        self.records = records
+
+    async def list_records(self):
+        return self.records
+
+
+def begin(ma, store, monkeypatch):
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(bridge.asyncio, "sleep", fast_sleep)
+
+    async def run():
+        ap = bridge.AutoPair(ma, "peer-1")
+        await ap.begin(store)
+        return ap
+
+    return asyncio.run(run())
+
+
+def test_begin_starts_the_flow_when_not_paired(monkeypatch):
+    ma = FakeMA({"config/players/setup": [{"type": "form", "flow_id": "f9", "step_id": "enter_pin"}]})
+    ap = begin(ma, FakeStore([]), monkeypatch)
+    assert ap.flow_id == "f9"
+    assert [c for c, _ in ma.calls] == ["config/players/setup"]
+
+
+def test_begin_leaves_an_already_paired_client_alone(monkeypatch):
+    ma = FakeMA({})
+    ap = begin(ma, FakeStore(["record"]), monkeypatch)
+    assert ap.flow_id is None and ma.calls == []
+
+
+def test_begin_retries_until_music_assistant_knows_the_player(monkeypatch):
+    ma = FakeMA({"config/players/setup": [
+        RuntimeError("player not found"),
+        {"type": "form", "flow_id": "f2", "step_id": "enter_pin"},
+    ]})
+    ap = begin(ma, FakeStore([]), monkeypatch)
+    assert ap.flow_id == "f2"
+    assert len(ma.calls) == 2
