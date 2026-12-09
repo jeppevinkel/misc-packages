@@ -1,0 +1,14 @@
+# Copy next to your .env (see .env.example) and run: docker compose up -d
+services:
+  sendspin-lights:
+    image: ghcr.io/jeppevinkel/sendspin-lights:latest
+    container_name: sendspin-lights
+    restart: unless-stopped
+    # Host networking: Music Assistant times and finds the client over the LAN
+    network_mode: host
+    env_file: .env
+    volumes:
+      - sendspin-lights-state:/state
+
+volumes:
+  sendspin-lights-state:
